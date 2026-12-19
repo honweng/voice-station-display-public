@@ -1,0 +1,27 @@
+# Example only. Set ALSA devices in audio-devices.env before installation.
+[Unit]
+Description=Assistant native voice station bridge
+Wants=openclaw-gateway.service
+After=default.target openclaw-gateway.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/voice-station
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=%h/.config/voice-station/audio-devices.env
+ExecStartPre=/usr/bin/test ${VOICE_CAPTURE_DEVICE} != SET_ME_AFTER_DISCOVERY
+ExecStartPre=/usr/bin/test ${VOICE_PLAYBACK_DEVICE} != SET_ME_AFTER_DISCOVERY
+StateDirectory=voice-station
+StateDirectoryMode=0700
+StandardOutput=append:%h/.local/state/voice-station/bridge.log
+StandardError=append:%h/.local/state/voice-station/bridge.log
+ExecStart=%h/voice-station/.venv/bin/python %h/voice-station/wake-bridge-native.py --device ${VOICE_CAPTURE_DEVICE} --playback-device ${VOICE_PLAYBACK_DEVICE} --realtime --continuous --no-close-sound --wake-gain-db 6
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

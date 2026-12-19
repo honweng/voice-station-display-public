@@ -1,0 +1,18 @@
+# Example only. Requires the project virtual environment and Rev A display.
+[Unit]
+Description=Assistant display service
+After=basic.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/voice-station/neon/boot-preview
+ExecStart=%h/voice-station/.venv/bin/python display_service.py --theme robot
+Environment=PYTHONUNBUFFERED=1
+RuntimeDirectory=voice-station-display
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
