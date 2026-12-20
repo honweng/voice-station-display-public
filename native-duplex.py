@@ -16,6 +16,25 @@ import time
 import wave
 
 
+def direct_turn_complete(spoken_at, turn_ended_at, audio_done_at=0.0):
+    """A text segment alone does not establish that the Gateway turn ended."""
+    return bool(spoken_at and max(turn_ended_at, audio_done_at) >= spoken_at)
+
+
+DIRECT_SETTLE_SECONDS = 3.0
+
+
+class GatewaySessionLost(RuntimeError):
+    """The current Talk session can no longer accept microphone audio."""
+
+
+def direct_reply_settled(spoken_at, turn_ended_at, audio_done_at, now):
+    """Some Gateway builds omit terminal events for direct spoken replies."""
+    return direct_turn_complete(spoken_at, turn_ended_at, audio_done_at) or bool(
+        spoken_at and now - spoken_at >= DIRECT_SETTLE_SECONDS
+    )
+
+
 def close_capture_process(process):
     """Reap the microphone process and release its pipes after capture stops."""
     if process is None:
@@ -112,7 +131,7 @@ def same_answer(a, b):
 
 def load_helper(root):
     sys.path.insert(0, str(root))
-    spec = importlib.util.spec_from_file_location("station_capture", root / "realtime-capture.py")
+    spec = importlib.util.spec_from_file_location("realtime_capture", root / "realtime-capture.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -172,7 +191,7 @@ def open_ready_relay(h, cancelled):
                 raise RuntimeError("Local capture stopped during Gateway startup") from exc
 
 
-def main():
+def main(reconnecting=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -187,8 +206,10 @@ def main():
     parser.add_argument("--gain-db", type=float, default=6)
     parser.add_argument("--test-seconds", type=float, default=0)
     args = parser.parse_args()
+    if reconnecting:
+        args.open_sound = None
     os.environ.setdefault("OPENCLAW_SESSION_KEY", "agent:main:voice-station")
-    os.environ.setdefault("OPENCLAW_TALK_VOICE", "")
+    os.environ.setdefault("OPENCLAW_TALK_VOICE", "juniper")
     h = load_helper(args.project)
     display_speech = DisplaySpeechSignal()
 
@@ -213,8 +234,8 @@ def main():
                     self.process.stdin.close()
                 except (BrokenPipeError, OSError, ValueError):
                     pass
-    if os.environ.get("ASSISTANT_RELAY_PATH"):
-        h.RELAY = Path(os.environ["ASSISTANT_RELAY_PATH"])
+    if os.environ.get("KAIA_RELAY_PATH"):
+        h.RELAY = Path(os.environ["KAIA_RELAY_PATH"])
     stop = threading.Event()
     relay = None
     events = queue.Queue()
@@ -235,6 +256,8 @@ def main():
     last_final_text_at = 0.0
     spoken_text = ""
     spoken_at = 0.0
+    turn_ended_at = 0.0
+    audio_done_at = 0.0
     agent_started_at = 0.0
     agent_final_at = 0.0
     final_text = ""
@@ -370,10 +393,14 @@ def main():
                     pending = False
                     last_final_text_at = now
                     h.status("native_spoken_answer_complete", delegated=True)
-            elif pending and not agent_started_at and spoken_at and now - spoken_at >= 2:
-                # Direct answers have no backing agent lifecycle.
+            elif pending and not agent_started_at and direct_reply_settled(
+                    spoken_at, turn_ended_at, audio_done_at, now):
+                # Only direct, non-progress replies may use the fallback.
                 pending = False
                 last_final_text_at = spoken_at
+                h.status("native_spoken_answer_complete", delegated=False,
+                         completionSource="gateway" if direct_turn_complete(
+                             spoken_at, turn_ended_at, audio_done_at) else "direct_text_fallback")
             idle_limit = args.idle_seconds if turns else args.initial_idle_seconds
             if (not args.test_seconds and not pending and not agent_busy and
                     now >= playback_until and
@@ -385,7 +412,9 @@ def main():
                 continue
             typ = message.get("type")
             if typ in ("readerError", "senderError"):
-                raise RuntimeError(message.get("error", typ))
+                if player:
+                    player.interrupt()
+                raise GatewaySessionLost(typ)
             if typ == "gateway.event":
                 payload = message.get("payload") or {}
                 data = payload.get("data") or {}
@@ -428,8 +457,10 @@ def main():
             payload = message.get("payload") or {}
             talk = payload.get("talkEvent") or {}
             kind = talk.get("type")
-            if kind == "session.error":
-                raise RuntimeError("Gateway reported a session error")
+            if kind in ("session.error", "session.closed"):
+                if player:
+                    player.interrupt()
+                raise GatewaySessionLost(kind)
             if kind == "transcript.done":
                 # A direct reply can precede the finalized input transcript.
                 if now - last_final_text_at > 5 or last_final_text_at < last_activity:
@@ -442,9 +473,13 @@ def main():
                 final_text = ""
                 spoken_text = ""
                 spoken_at = 0.0
+                turn_ended_at = 0.0
+                audio_done_at = 0.0
                 turns += 1
                 h.status("native_user_transcript_received", count=turns)
             elif kind == "output.audio.delta":
+                audio_done_at = 0.0
+                turn_ended_at = 0.0
                 encoded = payload.get("audioBase64")
                 if encoded:
                     pcm = base64.b64decode(encoded, validate=True)
@@ -458,8 +493,13 @@ def main():
                         player = player or DisplayReplyPlayer(args.playback_device)
                         player.write(pcm)
                     audio_chunks += 1
+            elif kind == "output.audio.done":
+                audio_done_at = now
+                h.status("native_output_audio_done")
             elif kind in ("turn.ended", "turn.cancelled"):
                 h.status("native_turn_terminal", eventType=kind)
+                if kind == "turn.ended":
+                    turn_ended_at = now
                 if kind == "turn.cancelled" and player:
                     # Follow the provider's cancellation, with no local VAD cancellation.
                     player.interrupt()
@@ -469,6 +509,10 @@ def main():
                     playback_until = now
             elif kind == "output.text.done":
                 text = event_text(talk, payload)
+                # A later text segment invalidates completion of an earlier one,
+                # even if no new audio delta has arrived yet.
+                turn_ended_at = 0.0
+                audio_done_at = 0.0
                 if is_progress_ack(text):
                     if not pending:
                         pending_since = now
@@ -477,6 +521,11 @@ def main():
                     spoken_at = 0.0
                     h.status("native_progress_ack", holdingForFinal=True)
                 elif text:
+                    if not pending:
+                        pending_since = now
+                        pending = True
+                    elif not agent_started_at:
+                        pending_since = now
                     spoken_text = text
                     spoken_at = now
                     h.status("native_spoken_segment_complete", agentBusy=agent_busy)
@@ -507,5 +556,16 @@ def main():
     print(json.dumps({"ok": True, "completedTurns": turns}), flush=True)
 
 
+def run_with_recovery():
+    try:
+        main()
+    except GatewaySessionLost as exc:
+        print(f"native-duplex: Talk session lost ({exc}); reconnecting once",
+              file=sys.stderr, flush=True)
+        time.sleep(1.5)
+        # Start with a new microphone stream. Never replay buffered audio.
+        main(reconnecting=True)
+
+
 if __name__ == "__main__":
-    main()
+    run_with_recovery()
